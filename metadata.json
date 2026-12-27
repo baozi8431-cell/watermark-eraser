@@ -1,0 +1,6 @@
+{
+  "name": "净影",
+  "description": "本地离线图片与视频去水印工具，支持画笔涂抹、框选智能修补、柔和模糊、边缘裁剪及导出分享。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
