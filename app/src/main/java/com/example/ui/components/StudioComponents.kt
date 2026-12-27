@@ -27,12 +27,16 @@ import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.BlurOn
 import androidx.compose.material.icons.outlined.Crop
 import androidx.compose.material.icons.outlined.GridOn
+import androidx.compose.material.icons.outlined.LayersClear
 import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -54,16 +58,75 @@ import com.example.model.CornerPreset
 import com.example.model.NormalizedRegion
 import com.example.model.ProcessingStatus
 import com.example.model.RemovalMode
+import com.example.model.WatermarkTone
 import kotlin.math.abs
 
 fun RemovalMode.icon(): ImageVector =
   when (this) {
+    RemovalMode.TRUE_UNBLEND -> Icons.Outlined.LayersClear
     RemovalMode.SMART_LOGO -> Icons.Outlined.AutoAwesome
     RemovalMode.SMART_INPAINT -> Icons.Outlined.AutoFixHigh
     RemovalMode.SOFT_BLUR -> Icons.Outlined.BlurOn
     RemovalMode.MOSAIC -> Icons.Outlined.GridOn
     RemovalMode.CROP -> Icons.Outlined.Crop
   }
+
+@Composable
+fun UnblendControlsPanel(
+  strength: Float,
+  tone: WatermarkTone,
+  onStrengthChange: (Float) -> Unit,
+  onToneChange: (WatermarkTone) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Column(
+    modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp),
+    verticalArrangement = Arrangement.spacedBy(4.dp),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      WatermarkTone.entries.forEach { t ->
+        FilterChip(
+          selected = t == tone,
+          onClick = { onToneChange(t) },
+          label = { Text(t.label, style = MaterialTheme.typography.labelMedium) },
+          colors =
+            FilterChipDefaults.filterChipColors(
+              selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+              selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            ),
+          modifier = Modifier.testTag("unblend_tone_${t.name.lowercase()}"),
+        )
+      }
+      Spacer(modifier = Modifier.weight(1f))
+      Text(
+        text = "去印 ${(strength * 100).toInt()}%",
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.primary,
+      )
+    }
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Text(
+        text = "强度",
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      Slider(
+        value = strength,
+        onValueChange = onStrengthChange,
+        valueRange = 0.45f..1.45f,
+        modifier = Modifier.weight(1f).height(28.dp).testTag("unblend_strength_slider"),
+      )
+    }
+  }
+}
 
 @Composable
 fun CornerPresetRow(

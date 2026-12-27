@@ -142,7 +142,7 @@ fun SettingsScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            listOf(RemovalMode.SMART_LOGO, RemovalMode.SMART_INPAINT, RemovalMode.SOFT_BLUR).forEach { mode ->
+            listOf(RemovalMode.TRUE_UNBLEND, RemovalMode.SMART_LOGO, RemovalMode.SOFT_BLUR).forEach { mode ->
               FilterChip(
                 selected = settings.defaultVideoMode == mode,
                 onClick = { onSetDefaultVideoMode(mode) },

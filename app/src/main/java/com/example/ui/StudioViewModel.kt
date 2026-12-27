@@ -21,6 +21,8 @@ import com.example.model.NormalizedRegion
 import com.example.model.ProcessingStatus
 import com.example.model.RemovalMode
 import com.example.model.VideoMetadata
+import com.example.model.WatermarkTone
+import com.example.processing.AlphaUnblender
 import com.example.processing.CornerWatermarkDetector
 import com.example.processing.DemoMediaGenerator
 import com.example.processing.ImageInpainter
@@ -45,7 +47,9 @@ data class ImageEditorState(
   val resultBitmap: Bitmap? = null,
   val savedOutputFile: File? = null,
   val activeTool: ImageTool = ImageTool.BOX,
-  val removalMode: RemovalMode = RemovalMode.SMART_LOGO,
+  val removalMode: RemovalMode = RemovalMode.TRUE_UNBLEND,
+  val unblendStrength: Float = 1.0f,
+  val watermarkTone: WatermarkTone = WatermarkTone.AUTO,
   val brushSizeNormalized: Float = 0.042f,
   val strokes: List<BrushStroke> = emptyList(),
   val redoStrokes: List<BrushStroke> = emptyList(),
@@ -80,7 +84,9 @@ data class VideoEditorState(
   val regions: List<NormalizedRegion> = emptyList(),
   val selectedRegionId: String? = null,
   val cropRegion: NormalizedRegion = NormalizedRegion.FULL,
-  val removalMode: RemovalMode = RemovalMode.SMART_LOGO,
+  val removalMode: RemovalMode = RemovalMode.TRUE_UNBLEND,
+  val unblendStrength: Float = 1.0f,
+  val watermarkTone: WatermarkTone = WatermarkTone.AUTO,
   val outputFile: File? = null,
   val isShowingResult: Boolean = false,
   val isSavedToGallery: Boolean = false,
@@ -182,7 +188,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
           title = "图片去水印",
           originalBitmap = bitmap,
           activeTool = ImageTool.BOX,
-          removalMode = RemovalMode.SMART_LOGO,
+          removalMode = RemovalMode.TRUE_UNBLEND,
         )
     }
   }
@@ -205,10 +211,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
           title = "双角水印实测图",
           originalBitmap = sample,
           activeTool = ImageTool.BOX,
-          removalMode = RemovalMode.SMART_LOGO,
+          removalMode = RemovalMode.TRUE_UNBLEND,
+          unblendStrength = 1.0f,
+          watermarkTone = WatermarkTone.AUTO,
           regions = detected,
         )
-      _snackbarMessage.value = "已自动锁定左上与右下角水印"
+      _snackbarMessage.value = "已锁定左上与右下角水印，点击即可无痕还原底图"
     }
   }
 
@@ -233,7 +241,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         state.copy(
           regions = nextRegions,
           activeTool = ImageTool.BOX,
-          removalMode = if (state.removalMode == RemovalMode.CROP) RemovalMode.SMART_LOGO else state.removalMode,
+          removalMode = if (state.removalMode == RemovalMode.CROP) RemovalMode.TRUE_UNBLEND else state.removalMode,
           isShowingResult = false,
           isSavedToGallery = false,
         )
@@ -242,6 +250,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (preset == CornerPreset.BOTH_DIAG) "已智能识别左上+右下角水印"
         else "已切换${preset.label}水印框"
     }
+  }
+
+  fun setImageUnblendStrength(strength: Float) {
+    _imageState.update { it.copy(unblendStrength = strength.coerceIn(0.45f, 1.45f)) }
+  }
+
+  fun setImageWatermarkTone(tone: WatermarkTone) {
+    _imageState.update { it.copy(watermarkTone = tone) }
+  }
+
+  fun setVideoUnblendStrength(strength: Float) {
+    _videoState.update { it.copy(unblendStrength = strength.coerceIn(0.45f, 1.45f)) }
+  }
+
+  fun setVideoWatermarkTone(tone: WatermarkTone) {
+    _videoState.update { it.copy(watermarkTone = tone) }
   }
 
   fun openSampleImage() {
@@ -266,7 +290,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
           title = "咖啡馆水印示例图",
           originalBitmap = sample,
           activeTool = ImageTool.BOX,
-          removalMode = RemovalMode.SMART_LOGO,
+          removalMode = RemovalMode.TRUE_UNBLEND,
           regions = listOf(preRegion),
         )
     }
@@ -421,9 +445,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 regions = state.regions,
                 crop = state.cropRegion,
                 mode = state.removalMode,
+                unblendParams =
+                  AlphaUnblender.UnblendParams(
+                    strength = state.unblendStrength,
+                    tone = state.watermarkTone,
+                  ),
               ) { p ->
                 val text =
                   when {
+                    state.removalMode == RemovalMode.TRUE_UNBLEND -> "正在反推透明度并还原原始底图..."
                     p < 0.3f -> "正在构建多尺度纹理..."
                     p < 0.8f -> "正在智能融合修补区域..."
                     else -> "正在羽化边缘细节..."
@@ -778,6 +808,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             endMs = state.rangeEndMs,
             targetFps = targetFps,
             maxDimension = maxDim,
+            unblendParams =
+              AlphaUnblender.UnblendParams(
+                strength = state.unblendStrength,
+                tone = state.watermarkTone,
+              ),
           ) { p, label ->
             _videoState.update {
               it.copy(processing = ProcessingStatus(isProcessing = true, progress = p, label = label))

@@ -38,6 +38,7 @@ object ImageInpainter {
     regions: List<NormalizedRegion>,
     crop: NormalizedRegion,
     mode: RemovalMode,
+    unblendParams: AlphaUnblender.UnblendParams = AlphaUnblender.UnblendParams(),
     onProgress: (Float) -> Unit = {},
   ): Bitmap {
     coroutineContext.ensureActive()
@@ -51,6 +52,28 @@ object ImageInpainter {
 
     val width = source.width
     val height = source.height
+    if (mode == RemovalMode.TRUE_UNBLEND && regions.isNotEmpty() && strokes.isEmpty()) {
+      val pixels = IntArray(width * height)
+      source.getPixels(pixels, 0, width, 0, 0, width, height)
+      regions.forEachIndexed { idx, region ->
+        coroutineContext.ensureActive()
+        AlphaUnblender.unblendRegionInPlace(pixels, width, height, region, unblendParams)
+        onProgress(0.25f + ((idx + 1f) / regions.size) * 0.68f)
+      }
+      val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+      bmp.setPixels(pixels, 0, width, 0, 0, width, height)
+      val finalBmp =
+        if (crop.left > 0.005f || crop.top > 0.005f || crop.right < 0.995f || crop.bottom < 0.995f) {
+          val c = applyCrop(bmp, crop)
+          if (c !== bmp) bmp.recycle()
+          c
+        } else {
+          bmp
+        }
+      onProgress(1f)
+      return finalBmp
+    }
+
     if (mode == RemovalMode.SMART_LOGO && regions.isNotEmpty() && strokes.isEmpty()) {
       val pixels = IntArray(width * height)
       source.getPixels(pixels, 0, width, 0, 0, width, height)
@@ -106,6 +129,7 @@ object ImageInpainter {
         source.copy(Bitmap.Config.ARGB_8888, true)
       } else {
         when (mode) {
+          RemovalMode.TRUE_UNBLEND,
           RemovalMode.SMART_LOGO,
           RemovalMode.SMART_INPAINT -> inpaintSmart(source, mask, onProgress)
           RemovalMode.SOFT_BLUR -> applyFeatheredBlur(source, mask, onProgress)
@@ -135,6 +159,8 @@ object ImageInpainter {
     mode: RemovalMode,
     scratchPixels: IntArray? = null,
     precomputedMasks: Map<String, ByteArray>? = null,
+    precomputedMattes: Map<String, AlphaUnblender.RegionAlphaMatte>? = null,
+    unblendParams: AlphaUnblender.UnblendParams = AlphaUnblender.UnblendParams(),
   ) {
     val w = frame.width
     val h = frame.height
@@ -150,6 +176,16 @@ object ImageInpainter {
       val x1 = (r.right * w).toInt().coerceIn(x0 + 1, w)
       val y1 = (r.bottom * h).toInt().coerceIn(y0 + 1, h)
       when (mode) {
+        RemovalMode.TRUE_UNBLEND -> {
+          AlphaUnblender.unblendRegionInPlace(
+            pixels = pixels,
+            w = w,
+            h = h,
+            region = r,
+            params = unblendParams,
+            precomputedMatte = precomputedMattes?.get(region.id),
+          )
+        }
         RemovalMode.SMART_LOGO -> {
           val mask =
             precomputedMasks?.get(region.id)?.takeIf { it.size == (x1 - x0) * (y1 - y0) }

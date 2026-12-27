@@ -88,12 +88,14 @@ import com.example.model.ImageTool
 import com.example.model.NormalizedPoint
 import com.example.model.NormalizedRegion
 import com.example.model.RemovalMode
+import com.example.model.WatermarkTone
 import com.example.processing.MediaStoreHelper
 import com.example.ui.components.CornerPresetRow
 import com.example.ui.components.CropOverlay
 import com.example.ui.components.ModeSelectorRow
 import com.example.ui.components.PillBadge
 import com.example.ui.components.ProcessingOverlay
+import com.example.ui.components.UnblendControlsPanel
 import com.example.ui.theme.CoralMask
 import com.example.ui.theme.CoralMaskSoft
 import kotlin.math.min
@@ -105,6 +107,8 @@ fun ImageEditorScreen(
   onBack: () -> Unit,
   onSelectTool: (ImageTool) -> Unit,
   onSelectMode: (RemovalMode) -> Unit,
+  onUnblendStrengthChange: (Float) -> Unit,
+  onWatermarkToneChange: (WatermarkTone) -> Unit,
   onBrushSizeChange: (Float) -> Unit,
   onAddStroke: (BrushStroke) -> Unit,
   onAddRegion: (NormalizedRegion) -> Unit,
@@ -283,6 +287,15 @@ fun ImageEditorScreen(
             // One-tap Corner Preset Row (AI生成 top-left + 即梦AI bottom-right, etc.)
             if (state.removalMode != RemovalMode.CROP) {
               CornerPresetRow(onApplyPreset = onApplyCornerPreset)
+            }
+
+            if (state.removalMode == RemovalMode.TRUE_UNBLEND) {
+              UnblendControlsPanel(
+                strength = state.unblendStrength,
+                tone = state.watermarkTone,
+                onStrengthChange = onUnblendStrengthChange,
+                onToneChange = onWatermarkToneChange,
+              )
             }
 
             // Tool Bar (Brush / Eraser / Box / Crop)

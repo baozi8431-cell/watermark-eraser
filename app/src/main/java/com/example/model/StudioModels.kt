@@ -9,11 +9,18 @@ enum class MediaKind(val label: String) {
 }
 
 enum class RemovalMode(val label: String, val subtitle: String) {
-  SMART_LOGO("智能去标", "仅擦除文字/Logo笔画，保留底图纹理"),
+  TRUE_UNBLEND("无痕还原", "反透明还原底图细节，不模糊不遮挡"),
+  SMART_LOGO("笔画修补", "仅擦除极厚/不透明文字笔画"),
   SMART_INPAINT("整块修补", "周边像素多尺度融合填充整块区域"),
   SOFT_BLUR("柔和模糊", "羽化高斯平滑遮盖"),
   MOSAIC("像素马赛克", "规整网格马赛克遮盖"),
   CROP("边框裁剪", "无损裁掉边缘水印区域"),
+}
+
+enum class WatermarkTone(val label: String) {
+  AUTO("自动"),
+  LIGHT("浅色水印"),
+  DARK("深色水印"),
 }
 
 enum class CornerPreset(val label: String) {

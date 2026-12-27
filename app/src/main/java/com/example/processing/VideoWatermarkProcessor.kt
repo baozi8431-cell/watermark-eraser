@@ -147,7 +147,8 @@ object VideoWatermarkProcessor {
     startMs: Long,
     endMs: Long,
     targetFps: Int = 20,
-    maxDimension: Int = 854,
+    maxDimension: Int = 1280,
+    unblendParams: AlphaUnblender.UnblendParams = AlphaUnblender.UnblendParams(),
     onProgress: (Float, String) -> Unit,
   ): Result<File> =
     withContext(Dispatchers.Default) {
@@ -159,12 +160,13 @@ object VideoWatermarkProcessor {
       val srcW = meta.width.coerceAtLeast(16)
       val srcH = meta.height.coerceAtLeast(16)
 
-      // Determine output resolution (even dimensions required for H.264)
+      // Determine output resolution (16px aligned for universal hardware/emulator H.264 compatibility)
       val cropW = if (mode == RemovalMode.CROP) (srcW * clampedCrop.width).roundToInt() else srcW
       val cropH = if (mode == RemovalMode.CROP) (srcH * clampedCrop.height).roundToInt() else srcH
       val scale = min(1f, maxDimension.toFloat() / max(cropW, cropH).coerceAtLeast(1))
-      val outW = ((cropW * scale).roundToInt() / 2 * 2).coerceIn(160, maxDimension / 2 * 2)
-      val outH = ((cropH * scale).roundToInt() / 2 * 2).coerceIn(160, maxDimension / 2 * 2)
+      val maxAligned = (maxDimension / 16) * 16
+      val outW = (((cropW * scale).roundToInt() / 16) * 16).coerceIn(160, maxAligned.coerceAtLeast(160))
+      val outH = (((cropH * scale).roundToInt() / 16) * 16).coerceIn(160, maxAligned.coerceAtLeast(160))
 
       val fps = targetFps.coerceIn(12, 30)
       val durationMs = meta.durationMs.coerceAtLeast(200L)
@@ -175,13 +177,42 @@ object VideoWatermarkProcessor {
 
       val retriever = MediaMetadataRetriever()
       var encoder: MediaCodec? = null
+      var encoderReleased = false
       var muxer: MediaMuxer? = null
       var muxerStarted = false
+      var muxerStopped = false
+      var muxerReleased = false
+      var muxerVideoTrack = -1
       var muxerAudioTrack = -1
       var videoSamplesWritten = 0
       var audioSamplesWritten = 0
+      var lastVideoPtsUs = -1L
+      var lastAudioPtsUs = -1L
+      var pendingFirstAudioBytes: ByteArray? = null
+      var pendingFirstAudioPtsUs = -1L
+      var pendingFirstAudioFlags = 0
+      var audioDrainDone = true
       val audioExtractor = MediaExtractor()
+      var audioExtractorReleased = false
       val tempOutput = File(outputFile.parentFile, "${outputFile.nameWithoutExtension}_tmp.mp4")
+
+      fun safeStopAndReleaseMuxer() {
+        val active = muxer ?: return
+        if (muxerStarted && !muxerStopped) {
+          muxerStopped = true
+          // Only stop when every added track received at least one valid sample
+          val allTracksPopulated =
+            videoSamplesWritten > 0 && (muxerAudioTrack < 0 || audioSamplesWritten > 0)
+          if (allTracksPopulated) {
+            runCatching { active.stop() }
+          }
+        }
+        if (!muxerReleased) {
+          muxerReleased = true
+          runCatching { active.release() }
+        }
+        muxer = null
+      }
 
       try {
         outputFile.parentFile?.mkdirs()
@@ -207,12 +238,7 @@ object VideoWatermarkProcessor {
           }
         encoder = activeEncoder
 
-        val activeMuxer =
-          MediaMuxer(tempOutput.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        muxer = activeMuxer
-
-        // Probe optional original audio track and verify it is MP4-muxer compatible with >= 1 readable sample
-        var audioTrackIndex = -1
+        // Probe optional original audio track and pre-read its FIRST valid sample BEFORE adding to MediaMuxer
         var audioFormat: MediaFormat? = null
         val supportedAudioMimes =
           setOf("audio/mp4a-latm", "audio/3gpp", "audio/amr-wb", "audio/mpeg")
@@ -221,28 +247,48 @@ object VideoWatermarkProcessor {
           for (i in 0 until audioExtractor.trackCount) {
             val f = audioExtractor.getTrackFormat(i)
             val mime = f.getString(MediaFormat.KEY_MIME)?.lowercase() ?: ""
-            if (mime in supportedAudioMimes) {
-              audioExtractor.selectTrack(i)
-              val probeBuf = ByteBuffer.allocate(64 * 1024)
-              val probeSize = audioExtractor.readSampleData(probeBuf, 0)
-              if (probeSize > 0 && audioExtractor.sampleTime >= 0L) {
-                audioTrackIndex = i
-                audioFormat = f
-                audioExtractor.seekTo(0L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                break
-              }
-              audioExtractor.unselectTrack(i)
+            if (mime !in supportedAudioMimes) continue
+            val sampleRate =
+              if (f.containsKey(MediaFormat.KEY_SAMPLE_RATE)) f.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 0
+            val channels =
+              if (f.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) f.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 0
+            val hasValidCsd =
+              mime != "audio/mp4a-latm" || (f.containsKey("csd-0") && (f.getByteBuffer("csd-0")?.remaining() ?: 0) > 0)
+            if (sampleRate <= 0 || channels <= 0 || !hasValidCsd) continue
+
+            audioExtractor.selectTrack(i)
+            val probeBuf = ByteBuffer.allocate(256 * 1024)
+            val probeSize = audioExtractor.readSampleData(probeBuf, 0)
+            val probePts = audioExtractor.sampleTime
+            if (probeSize > 0 && probePts >= 0L) {
+              val copy = ByteArray(probeSize)
+              probeBuf.position(0)
+              probeBuf.limit(probeSize)
+              probeBuf.get(copy)
+              pendingFirstAudioBytes = copy
+              pendingFirstAudioPtsUs = probePts
+              pendingFirstAudioFlags =
+                if ((audioExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                  MediaCodec.BUFFER_FLAG_KEY_FRAME
+                } else {
+                  0
+                }
+              audioFormat = f
+              audioDrainDone = !audioExtractor.advance()
+              break
             }
+            audioExtractor.unselectTrack(i)
           }
         } catch (_: Exception) {
-          audioTrackIndex = -1
           audioFormat = null
+          pendingFirstAudioBytes = null
+          audioDrainDone = true
         }
 
-        val hasAudio = audioTrackIndex >= 0 && audioFormat != null
-        var muxerVideoTrack = -1
-        var lastVideoPtsUs = -1L
         val bufferInfo = MediaCodec.BufferInfo()
+        val audioBuf = ByteBuffer.allocate(256 * 1024)
+        val audioInfo = MediaCodec.BufferInfo()
+        var encoderOutputFormat: MediaFormat? = null
 
         val workBitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
         val workCanvas = Canvas(workBitmap)
@@ -250,12 +296,12 @@ object VideoWatermarkProcessor {
         val argbPixels = IntArray(outW * outH)
         val yuvBuffer = ByteArray(outW * outH * 3 / 2)
 
-        // For SMART_LOGO mode, analyze 6 frames across the clip to isolate the exact static watermark strokes
-        val precomputedMasks: Map<String, ByteArray>? =
-          if (mode == RemovalMode.SMART_LOGO && validRegions.isNotEmpty()) {
-            onProgress(0.05f, "正在多帧分析静态水印轮廓...")
-            val sampleCount = min(6, totalFrames)
-            val sampledFrames = ArrayList<IntArray>(sampleCount)
+        // Sample frames across clip to solve exact static alpha matte (TRUE_UNBLEND) or stroke mask (SMART_LOGO)
+        val sampledFrames: List<IntArray> =
+          if ((mode == RemovalMode.TRUE_UNBLEND || mode == RemovalMode.SMART_LOGO) && validRegions.isNotEmpty()) {
+            onProgress(0.05f, if (mode == RemovalMode.TRUE_UNBLEND) "正在多帧反推水印透明度..." else "正在多帧分析静态水印轮廓...")
+            val sampleCount = min(8, totalFrames)
+            val list = ArrayList<IntArray>(sampleCount)
             for (s in 0 until sampleCount) {
               coroutineContext.ensureActive()
               val sMs =
@@ -268,35 +314,139 @@ object VideoWatermarkProcessor {
               raw.recycle()
               val buf = IntArray(outW * outH)
               workBitmap.getPixels(buf, 0, outW, 0, 0, outW, outH)
-              sampledFrames.add(buf)
+              list.add(buf)
             }
-            if (sampledFrames.isNotEmpty()) {
-              buildMap {
-                validRegions.forEach { r ->
-                  val x0 = (r.left * outW).toInt().coerceIn(0, outW - 1)
-                  val y0 = (r.top * outH).toInt().coerceIn(0, outH - 1)
-                  val x1 = (r.right * outW).toInt().coerceIn(x0 + 1, outW)
-                  val y1 = (r.bottom * outH).toInt().coerceIn(y0 + 1, outH)
-                  put(
-                    r.id,
-                    CornerWatermarkDetector.buildTemporalStrokeMaskForRect(
-                      framePixelsList = sampledFrames,
-                      w = outW,
-                      x0 = x0,
-                      y0 = y0,
-                      x1 = x1,
-                      y1 = y1,
-                      dilateRadius = max(3, min(outW, outH) / 220),
-                    ),
-                  )
-                }
+            list
+          } else {
+            emptyList()
+          }
+
+        val precomputedMattes: Map<String, AlphaUnblender.RegionAlphaMatte>? =
+          if (mode == RemovalMode.TRUE_UNBLEND && sampledFrames.isNotEmpty()) {
+            buildMap {
+              validRegions.forEach { r ->
+                put(
+                  r.id,
+                  AlphaUnblender.estimateTemporalVideoMatte(
+                    framePixelsList = sampledFrames,
+                    w = outW,
+                    h = outH,
+                    region = r,
+                    tone = unblendParams.tone,
+                  ),
+                )
               }
-            } else {
-              null
             }
           } else {
             null
           }
+
+        val precomputedMasks: Map<String, ByteArray>? =
+          if (mode == RemovalMode.SMART_LOGO && sampledFrames.isNotEmpty()) {
+            buildMap {
+              validRegions.forEach { r ->
+                val x0 = (r.left * outW).toInt().coerceIn(0, outW - 1)
+                val y0 = (r.top * outH).toInt().coerceIn(0, outH - 1)
+                val x1 = (r.right * outW).toInt().coerceIn(x0 + 1, outW)
+                val y1 = (r.bottom * outH).toInt().coerceIn(y0 + 1, outH)
+                put(
+                  r.id,
+                  CornerWatermarkDetector.buildTemporalStrokeMaskForRect(
+                    framePixelsList = sampledFrames,
+                    w = outW,
+                    x0 = x0,
+                    y0 = y0,
+                    x1 = x1,
+                    y1 = y1,
+                    dilateRadius = max(3, min(outW, outH) / 220),
+                  ),
+                )
+              }
+            }
+          } else {
+            null
+          }
+
+        fun ensureMuxerStartedForFirstSample(
+          firstVideoData: ByteBuffer,
+          firstVideoInfo: MediaCodec.BufferInfo,
+        ): Boolean {
+          if (muxerStarted) return true
+          val vFormat = encoderOutputFormat ?: runCatching { activeEncoder.outputFormat }.getOrNull() ?: return false
+          return try {
+            val m = MediaMuxer(tempOutput.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = m
+            val vTrack = m.addTrack(vFormat)
+            var aTrack = -1
+            val af = audioFormat
+            val firstAudio = pendingFirstAudioBytes
+            if (af != null && firstAudio != null && firstAudio.isNotEmpty() && pendingFirstAudioPtsUs >= 0L) {
+              aTrack = runCatching { m.addTrack(af) }.getOrDefault(-1)
+            }
+            m.start()
+            muxerVideoTrack = vTrack
+            muxerAudioTrack = aTrack
+            muxerStarted = true
+
+            // Immediately commit first real video sample and first pre-read audio sample
+            m.writeSampleData(vTrack, firstVideoData, firstVideoInfo)
+            videoSamplesWritten++
+            lastVideoPtsUs = firstVideoInfo.presentationTimeUs
+
+            if (aTrack >= 0 && firstAudio != null) {
+              audioInfo.set(0, firstAudio.size, pendingFirstAudioPtsUs, pendingFirstAudioFlags)
+              audioBuf.clear()
+              audioBuf.put(firstAudio)
+              audioBuf.flip()
+              m.writeSampleData(aTrack, audioBuf, audioInfo)
+              audioSamplesWritten++
+              lastAudioPtsUs = pendingFirstAudioPtsUs
+              pendingFirstAudioBytes = null
+            }
+            true
+          } catch (_: Exception) {
+            safeStopAndReleaseMuxer()
+            false
+          }
+        }
+
+        fun pumpAudioUpTo(limitPtsUs: Long) {
+          val m = muxer ?: return
+          if (!muxerStarted || muxerAudioTrack < 0 || audioDrainDone) return
+          while (!audioDrainDone) {
+            val rawPts = audioExtractor.sampleTime
+            if (rawPts < 0L) {
+              if (!audioExtractor.advance()) audioDrainDone = true
+              continue
+            }
+            if (rawPts > limitPtsUs) break
+            audioBuf.clear()
+            val sz = audioExtractor.readSampleData(audioBuf, 0)
+            if (sz < 0) {
+              audioDrainDone = true
+              break
+            }
+            if (sz > 0) {
+              val safePts = if (rawPts <= lastAudioPtsUs) lastAudioPtsUs + 1L else rawPts
+              val flags =
+                if ((audioExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                  MediaCodec.BUFFER_FLAG_KEY_FRAME
+                } else {
+                  0
+                }
+              audioInfo.set(0, sz, safePts, flags)
+              audioBuf.position(0)
+              audioBuf.limit(sz)
+              m.writeSampleData(muxerAudioTrack, audioBuf, audioInfo)
+              audioSamplesWritten++
+              lastAudioPtsUs = safePts
+            }
+            if (!audioExtractor.advance()) {
+              audioDrainDone = true
+              break
+            }
+          }
+        }
 
         fun drainEncoder(endOfStream: Boolean) {
           var eosQueued = !endOfStream
@@ -322,38 +472,50 @@ object VideoWatermarkProcessor {
               outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                 if (!endOfStream) break
                 tryAgainCount++
-                if (tryAgainCount > 80) break
+                if (tryAgainCount > 150) break
               }
               outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                 tryAgainCount = 0
-                if (!muxerStarted) {
-                  muxerVideoTrack = activeMuxer.addTrack(activeEncoder.outputFormat)
-                  if (hasAudio && audioFormat != null) {
-                    val maybeAudio = runCatching { activeMuxer.addTrack(audioFormat) }.getOrDefault(-1)
-                    if (maybeAudio >= 0) muxerAudioTrack = maybeAudio
-                  }
-                  activeMuxer.start()
-                  muxerStarted = true
-                }
+                encoderOutputFormat = activeEncoder.outputFormat
               }
               outIdx >= 0 -> {
                 tryAgainCount = 0
                 val encodedData = activeEncoder.getOutputBuffer(outIdx)
-                if (encodedData != null && bufferInfo.size > 0 && muxerStarted) {
-                  if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                    encodedData.position(bufferInfo.offset)
-                    encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                    val safePts =
-                      if (bufferInfo.presentationTimeUs <= lastVideoPtsUs) lastVideoPtsUs + 1_000L
-                      else bufferInfo.presentationTimeUs
-                    bufferInfo.presentationTimeUs = safePts
-                    lastVideoPtsUs = safePts
-                    activeMuxer.writeSampleData(muxerVideoTrack, encodedData, bufferInfo)
-                    videoSamplesWritten++
+                val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                if (encodedData != null && bufferInfo.size > 0 && !isConfig) {
+                  encodedData.position(bufferInfo.offset)
+                  encodedData.limit(bufferInfo.offset + bufferInfo.size)
+                  val safePts =
+                    if (bufferInfo.presentationTimeUs <= lastVideoPtsUs) lastVideoPtsUs + 1_000L
+                    else bufferInfo.presentationTimeUs
+                  val cleanFlags =
+                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) {
+                      MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    } else {
+                      0
+                    }
+                  val sampleInfo = MediaCodec.BufferInfo().apply {
+                    set(bufferInfo.offset, bufferInfo.size, safePts, cleanFlags)
+                  }
+
+                  if (!muxerStarted) {
+                    if (encoderOutputFormat == null) {
+                      encoderOutputFormat = runCatching { activeEncoder.outputFormat }.getOrNull()
+                    }
+                    ensureMuxerStartedForFirstSample(encodedData, sampleInfo)
+                  } else {
+                    val m = muxer
+                    if (m != null && muxerVideoTrack >= 0) {
+                      lastVideoPtsUs = safePts
+                      m.writeSampleData(muxerVideoTrack, encodedData, sampleInfo)
+                      videoSamplesWritten++
+                      pumpAudioUpTo(safePts)
+                    }
                   }
                 }
                 activeEncoder.releaseOutputBuffer(outIdx, false)
-                if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                if (isEos) {
                   break
                 }
               }
@@ -397,6 +559,8 @@ object VideoWatermarkProcessor {
               mode = mode,
               scratchPixels = argbPixels,
               precomputedMasks = precomputedMasks,
+              precomputedMattes = precomputedMattes,
+              unblendParams = unblendParams,
             )
           }
 
@@ -432,49 +596,24 @@ object VideoWatermarkProcessor {
         drainEncoder(true)
         workBitmap.recycle()
 
-        // Copy original audio track verbatim if added and started
-        if (muxerStarted && muxerAudioTrack >= 0) {
-          onProgress(0.94f, "正在合成原始音轨...")
-          val audioBuf = ByteBuffer.allocate(256 * 1024)
-          val audioInfo = MediaCodec.BufferInfo()
-          var lastAudioPtsUs = -1L
-          while (true) {
-            coroutineContext.ensureActive()
-            audioInfo.offset = 0
-            audioInfo.size = audioExtractor.readSampleData(audioBuf, 0)
-            if (audioInfo.size < 0) break
-            val rawPts = audioExtractor.sampleTime
-            if (rawPts >= 0L) {
-              val safePts = if (rawPts <= lastAudioPtsUs) lastAudioPtsUs + 1L else rawPts
-              lastAudioPtsUs = safePts
-              audioInfo.presentationTimeUs = safePts
-              audioInfo.flags =
-                if ((audioExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
-                  MediaCodec.BUFFER_FLAG_KEY_FRAME
-                } else {
-                  0
-                }
-              activeMuxer.writeSampleData(muxerAudioTrack, audioBuf, audioInfo)
-              audioSamplesWritten++
-            }
-            if (!audioExtractor.advance()) break
-          }
+        // Flush any remaining original audio packets past the last video timestamp
+        if (muxerStarted && muxerAudioTrack >= 0 && !audioDrainDone) {
+          onProgress(0.95f, "正在合成原始音轨...")
+          pumpAudioUpTo(Long.MAX_VALUE)
         }
-        runCatching { audioExtractor.release() }
-
-        // Stop muxer safely only if started and video track received real frames
-        val canStopMuxer =
-          muxerStarted && videoSamplesWritten > 0 && (muxerAudioTrack < 0 || audioSamplesWritten > 0)
-        muxerStarted = false
-        if (canStopMuxer) {
-          runCatching { activeMuxer.stop() }
+        if (!audioExtractorReleased) {
+          audioExtractorReleased = true
+          runCatching { audioExtractor.release() }
         }
-        runCatching { activeMuxer.release() }
-        muxer = null
 
-        runCatching { activeEncoder.stop() }
-        runCatching { activeEncoder.release() }
-        encoder = null
+        safeStopAndReleaseMuxer()
+
+        if (!encoderReleased) {
+          encoderReleased = true
+          runCatching { activeEncoder.stop() }
+          runCatching { activeEncoder.release() }
+          encoder = null
+        }
 
         if (videoSamplesWritten == 0) {
           tempOutput.delete()
@@ -495,22 +634,17 @@ object VideoWatermarkProcessor {
         Result.failure(e)
       } finally {
         runCatching { retriever.release() }
-        runCatching { audioExtractor.release() }
-        runCatching {
-          encoder?.stop()
-          encoder?.release()
+        if (!audioExtractorReleased) {
+          audioExtractorReleased = true
+          runCatching { audioExtractor.release() }
         }
-        runCatching {
-          if (
-            muxerStarted &&
-              videoSamplesWritten > 0 &&
-              (muxerAudioTrack < 0 || audioSamplesWritten > 0)
-          ) {
-            muxerStarted = false
-            muxer?.stop()
-          }
-          muxer?.release()
+        if (!encoderReleased) {
+          encoderReleased = true
+          runCatching { encoder?.stop() }
+          runCatching { encoder?.release() }
+          encoder = null
         }
+        safeStopAndReleaseMuxer()
       }
     }
 
@@ -524,6 +658,7 @@ object VideoWatermarkProcessor {
     val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
     for (info in codecList.codecInfos) {
       if (!info.isEncoder) continue
+      if (android.os.Build.VERSION.SDK_INT >= 29 && info.isAlias) continue
       if (info.supportedTypes.none { it.equals(MIME_AVC, ignoreCase = true) }) continue
       val caps = runCatching { info.getCapabilitiesForType(MIME_AVC) }.getOrNull() ?: continue
       val formats = caps.colorFormats

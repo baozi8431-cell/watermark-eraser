@@ -45,11 +45,11 @@ object CornerWatermarkDetector {
       }
       val searchZone =
         when (corner) {
-          CornerPreset.TOP_LEFT -> floatArrayOf(0f, 0f, 0.22f, 0.16f)
-          CornerPreset.BOTTOM_RIGHT -> floatArrayOf(0.73f, 0.81f, 0.99f, 0.985f)
-          CornerPreset.TOP_RIGHT -> floatArrayOf(0.76f, 0f, 0.99f, 0.16f)
-          CornerPreset.BOTTOM_LEFT -> floatArrayOf(0f, 0.81f, 0.26f, 0.985f)
-          CornerPreset.BOTH_DIAG -> floatArrayOf(0f, 0f, 0.22f, 0.16f)
+          CornerPreset.TOP_LEFT -> floatArrayOf(0f, 0f, 0.165f, 0.145f)
+          CornerPreset.BOTTOM_RIGHT -> floatArrayOf(0.75f, 0.82f, 0.99f, 0.985f)
+          CornerPreset.TOP_RIGHT -> floatArrayOf(0.81f, 0f, 0.99f, 0.145f)
+          CornerPreset.BOTTOM_LEFT -> floatArrayOf(0f, 0.82f, 0.24f, 0.985f)
+          CornerPreset.BOTH_DIAG -> floatArrayOf(0f, 0f, 0.165f, 0.145f)
         }
       val snapped =
         snapRegionToWatermark(
@@ -86,19 +86,27 @@ object CornerWatermarkDetector {
     val zw = zx1 - zx0
     val zh = zy1 - zy0
     val lum = FloatArray(zw * zh)
+    val sat = FloatArray(zw * zh)
     for (y in 0 until zh) {
       val row = (zy0 + y) * w + zx0
       val lrow = y * zw
       for (x in 0 until zw) {
         val px = pixels[row + x]
-        lum[lrow + x] =
-          0.299f * ((px shr 16) and 0xFF) +
-            0.587f * ((px shr 8) and 0xFF) +
-            0.114f * (px and 0xFF)
+        val r = ((px shr 16) and 0xFF).toFloat()
+        val g = ((px shr 8) and 0xFF).toFloat()
+        val b = (px and 0xFF).toFloat()
+        lum[lrow + x] = 0.299f * r + 0.587f * g + 0.114f * b
+        val mx = max(r, max(g, b))
+        val mn = min(r, min(g, b))
+        sat[lrow + x] = if (mx > 1f) (mx - mn) / mx else 0f
       }
     }
 
-    val baseline = estimateLocalBaseline(lum, zw, zh, radius = max(5, min(zw, zh) / 10))
+    val radius = max(5, min(zw, zh) / 10)
+    val baseline = estimateLocalBaseline(lum, zw, zh, radius = radius)
+    val meanSat = estimateLocalMean(sat, zw, zh, radius = radius)
+    val avgLum = lum.average().toFloat()
+    val brightBg = avgLum > 165f
     val active = BooleanArray(zw * zh)
     var count = 0
     for (y in 1 until zh - 1) {
@@ -106,11 +114,17 @@ object CornerWatermarkDetector {
       for (x in 1 until zw - 1) {
         val idx = row + x
         val excess = lum[idx] - baseline[idx]
+        val satDrop = meanSat[idx] - sat[idx]
         val gx = abs(lum[idx + 1] - lum[idx - 1])
         val gy = abs(lum[idx + zw] - lum[idx - zw])
         val edge = gx + gy
-        // Detect semi-transparent bright text/logo strokes + borders
-        if ((excess > 18f && lum[idx] > 85f) || (edge > 34f && excess > 9f)) {
+        val hit =
+          if (brightBg) {
+            (excess > 16f && lum[idx] > 218f && edge > 12f) || (edge > 28f && excess > 6f)
+          } else {
+            (excess > 20f && satDrop > 0.045f && lum[idx] > 90f) || (edge > 38f && satDrop > 0.04f)
+          }
+        if (hit) {
           active[idx] = true
           count++
         }

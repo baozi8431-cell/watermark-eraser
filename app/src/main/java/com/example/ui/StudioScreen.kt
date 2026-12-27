@@ -206,8 +206,8 @@ fun StudioScreen(
           SampleAssetCard(
             drawableRes = R.drawable.img_sample_corner,
             title = "双角水印实测图（AI生成+即梦AI）",
-            subtitle = "自动锁定左上与右下角，仅擦除文字笔画保留绸缎与云层纹理",
-            tag = "双角实测",
+            subtitle = "反透明还原底图细节，不模糊不遮挡，保留丝绸与云层原纹理",
+            tag = "无痕还原",
             tagColor = MaterialTheme.colorScheme.primaryContainer,
             tagTextColor = MaterialTheme.colorScheme.onPrimaryContainer,
             testTag = "corner_sample_image_button",
@@ -217,8 +217,8 @@ fun StudioScreen(
           SampleAssetCard(
             drawableRes = R.drawable.img_sample_corner,
             title = "双角水印实测视频（5 秒 MP4）",
-            subtitle = "多帧静态水印识别，精准消除左上角与右下角固定标识",
-            tag = "视频双角",
+            subtitle = "多帧反推固定角标透明度，逐帧还原无遮挡原始画面",
+            tag = "视频还原",
             tagColor = MaterialTheme.colorScheme.secondaryContainer,
             tagTextColor = MaterialTheme.colorScheme.onSecondaryContainer,
             isVideo = true,

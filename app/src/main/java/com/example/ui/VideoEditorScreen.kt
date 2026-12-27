@@ -75,12 +75,14 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.example.model.CornerPreset
 import com.example.model.NormalizedRegion
 import com.example.model.RemovalMode
+import com.example.model.WatermarkTone
 import com.example.processing.MediaStoreHelper
 import com.example.ui.components.CornerPresetRow
 import com.example.ui.components.CropOverlay
 import com.example.ui.components.ModeSelectorRow
 import com.example.ui.components.PillBadge
 import com.example.ui.components.ProcessingOverlay
+import com.example.ui.components.UnblendControlsPanel
 import com.example.ui.theme.CoralMask
 import com.example.ui.theme.CoralMaskSoft
 import kotlin.math.abs
@@ -92,6 +94,8 @@ fun VideoEditorScreen(
   onBack: () -> Unit,
   onSeekPreview: (Long) -> Unit,
   onSelectMode: (RemovalMode) -> Unit,
+  onUnblendStrengthChange: (Float) -> Unit,
+  onWatermarkToneChange: (WatermarkTone) -> Unit,
   onTimeRangeChange: (Long, Long) -> Unit,
   onAddRegion: () -> Unit,
   onSelectRegion: (String?) -> Unit,
@@ -317,6 +321,15 @@ fun VideoEditorScreen(
             // One-tap Corner Preset Row (左上+右下 / 左上 / 右下 / 右上 / 左下)
             if (state.removalMode != RemovalMode.CROP) {
               CornerPresetRow(onApplyPreset = onApplyCornerPreset)
+            }
+
+            if (state.removalMode == RemovalMode.TRUE_UNBLEND) {
+              UnblendControlsPanel(
+                strength = state.unblendStrength,
+                tone = state.watermarkTone,
+                onStrengthChange = onUnblendStrengthChange,
+                onToneChange = onWatermarkToneChange,
+              )
             }
 
             // Filmstrip Timeline Scrubber

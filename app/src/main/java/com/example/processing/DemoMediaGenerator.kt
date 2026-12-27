@@ -108,9 +108,27 @@ object DemoMediaGenerator {
           ?: return@withContext Result.failure(IllegalStateException("示例素材加载失败"))
 
       var encoder: MediaCodec? = null
+      var encoderReleased = false
       var muxer: MediaMuxer? = null
       var muxerStarted = false
+      var muxerStopped = false
+      var muxerReleased = false
       var samplesWritten = 0
+
+      fun safeStopAndReleaseMuxer() {
+        val active = muxer ?: return
+        if (muxerStarted && !muxerStopped) {
+          muxerStopped = true
+          if (samplesWritten > 0) {
+            runCatching { active.stop() }
+          }
+        }
+        if (!muxerReleased) {
+          muxerReleased = true
+          runCatching { active.release() }
+        }
+        muxer = null
+      }
 
       try {
         val format =
@@ -131,9 +149,7 @@ object DemoMediaGenerator {
           }
         encoder = activeEncoder
 
-        val activeMuxer =
-          MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        muxer = activeMuxer
+        var outputFormat: MediaFormat? = null
         var trackIndex = -1
         var lastPtsUs = -1L
         val info = MediaCodec.BufferInfo()
@@ -166,34 +182,63 @@ object DemoMediaGenerator {
               outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                 if (!eos) break
                 tryAgainCount++
-                if (tryAgainCount > 80) break
+                if (tryAgainCount > 150) break
               }
               outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                 tryAgainCount = 0
-                if (!muxerStarted) {
-                  trackIndex = activeMuxer.addTrack(activeEncoder.outputFormat)
-                  activeMuxer.start()
-                  muxerStarted = true
-                }
+                outputFormat = activeEncoder.outputFormat
               }
               outIdx >= 0 -> {
                 tryAgainCount = 0
                 val buf = activeEncoder.getOutputBuffer(outIdx)
-                if (buf != null && info.size > 0 && muxerStarted) {
-                  if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                    buf.position(info.offset)
-                    buf.limit(info.offset + info.size)
-                    val safePts =
-                      if (info.presentationTimeUs <= lastPtsUs) lastPtsUs + 1_000L
-                      else info.presentationTimeUs
-                    info.presentationTimeUs = safePts
-                    lastPtsUs = safePts
-                    activeMuxer.writeSampleData(trackIndex, buf, info)
-                    samplesWritten++
+                val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                if (buf != null && info.size > 0 && !isConfig) {
+                  buf.position(info.offset)
+                  buf.limit(info.offset + info.size)
+                  val safePts =
+                    if (info.presentationTimeUs <= lastPtsUs) lastPtsUs + 1_000L
+                    else info.presentationTimeUs
+                  val cleanFlags =
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) {
+                      MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    } else {
+                      0
+                    }
+                  val sampleInfo = MediaCodec.BufferInfo().apply {
+                    set(info.offset, info.size, safePts, cleanFlags)
+                  }
+                  if (!muxerStarted) {
+                    val fmt = outputFormat ?: runCatching { activeEncoder.outputFormat }.getOrNull()
+                    if (fmt != null) {
+                      val started =
+                        runCatching {
+                          val m =
+                            MediaMuxer(
+                              outFile.absolutePath,
+                              MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
+                            )
+                          muxer = m
+                          trackIndex = m.addTrack(fmt)
+                          m.start()
+                          muxerStarted = true
+                          m.writeSampleData(trackIndex, buf, sampleInfo)
+                          samplesWritten++
+                          lastPtsUs = safePts
+                        }.isSuccess
+                      if (!started) safeStopAndReleaseMuxer()
+                    }
+                  } else {
+                    val active = muxer
+                    if (active != null && trackIndex >= 0) {
+                      lastPtsUs = safePts
+                      active.writeSampleData(trackIndex, buf, sampleInfo)
+                      samplesWritten++
+                    }
                   }
                 }
                 activeEncoder.releaseOutputBuffer(outIdx, false)
-                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                if (isEos) break
               }
             }
           }
@@ -262,15 +307,14 @@ object DemoMediaGenerator {
         frameBitmap.recycle()
         source.recycle()
 
-        val canStop = muxerStarted && samplesWritten > 0
-        muxerStarted = false
-        if (canStop) runCatching { activeMuxer.stop() }
-        runCatching { activeMuxer.release() }
-        muxer = null
+        safeStopAndReleaseMuxer()
 
-        runCatching { activeEncoder.stop() }
-        runCatching { activeEncoder.release() }
-        encoder = null
+        if (!encoderReleased) {
+          encoderReleased = true
+          runCatching { activeEncoder.stop() }
+          runCatching { activeEncoder.release() }
+          encoder = null
+        }
 
         if (samplesWritten == 0) {
           outFile.delete()
@@ -282,17 +326,13 @@ object DemoMediaGenerator {
         outFile.delete()
         Result.failure(e)
       } finally {
-        runCatching {
-          encoder?.stop()
-          encoder?.release()
+        if (!encoderReleased) {
+          encoderReleased = true
+          runCatching { encoder?.stop() }
+          runCatching { encoder?.release() }
+          encoder = null
         }
-        runCatching {
-          if (muxerStarted && samplesWritten > 0) {
-            muxerStarted = false
-            muxer?.stop()
-          }
-          muxer?.release()
-        }
+        safeStopAndReleaseMuxer()
       }
     }
 

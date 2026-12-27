@@ -18,7 +18,7 @@ private val Context.settingsDataStore: DataStore<Preferences> by
 data class UserSettings(
   val exportFormat: ExportFormat = ExportFormat.PNG,
   val jpegQuality: Int = 94,
-  val defaultVideoMode: RemovalMode = RemovalMode.SMART_LOGO,
+  val defaultVideoMode: RemovalMode = RemovalMode.TRUE_UNBLEND,
   val videoMaxHeight: Int = 1280,
 )
 
@@ -40,7 +40,7 @@ class PreferencesRepository(private val context: Context) {
       val mode =
         prefs[Keys.DEFAULT_VIDEO_MODE]?.let { name ->
           RemovalMode.entries.firstOrNull { it.name == name }
-        } ?: RemovalMode.SMART_LOGO
+        } ?: RemovalMode.TRUE_UNBLEND
       UserSettings(
         exportFormat = fmt,
         jpegQuality = (prefs[Keys.JPEG_QUALITY] ?: 94).coerceIn(75, 100),
